@@ -82,7 +82,7 @@ public class SqlServerProviderTests : IAsyncLifetime
             Topic = "OldTopic",
             Data = "OldData",
             CreateTime = DateTime.Now.AddDays(-8), // 设置为旧消息
-            Status = MessageStatus.Waiting,
+            Status = MessageStatus.Success,
             ExecutableTime = DateTime.Now.AddMinutes(5),
             RetryCount = 0,
             Header = "OldHeader",

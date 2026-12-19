@@ -1,5 +1,4 @@
-﻿using System.Security.AccessControl;
-using LightMQ.Internal;
+﻿using LightMQ.Internal;
 using LightMQ.Options;
 using LightMQ.Storage;
 using Microsoft.Extensions.Logging;
@@ -29,42 +28,51 @@ public class ResetMessageBackgroundService : IBackgroundService
 
     public async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        try
+        var topics = _consumerProvider.GetConsumerInfos().Select(c => c.ConsumerOptions)
+            .Where(c => c.ResetInterval > TimeSpan.Zero).DistinctBy(c => c.Topic).ToArray();
+        if (topics.Length == 0)
         {
-            var consumers = _consumerProvider.GetConsumerInfos();
-            if (consumers.All(it => it.ConsumerOptions.ResetInterval == null))
-            {
-                _logger.LogDebug("所有消费者都没有配置重置时间间隔，不重置超时消息");
-                return;
-            }
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                // 通过分布式租约选举主节点，只有主节点执行重置扫描，
-                // 避免集群中每个节点都周期性扫描数据库
-                var isLeader = await _storageProvider.TryAcquireResetLeaseAsync(
-                    _options.Value.ResetOutOfDateInterval + _options.Value.ResetOutOfDateInterval,
-                    stoppingToken
-                );
-
-                if (isLeader)
-                {
-                    foreach (var consumer in consumers)
-                    {
-                        if (consumer.ConsumerOptions.ResetInterval == null)
-                            continue;
-                        await _storageProvider.ResetOutOfDateMessagesAsync(
-                            consumer.ConsumerOptions.Topic,
-                            DateTime.Now.Subtract(consumer.ConsumerOptions.ResetInterval!.Value),
-                            stoppingToken
-                        );
-                    }
-
-                    _logger.LogDebug("重置超时消息状态完成");
-                }
-
-                await Task.Delay(_options.Value.ResetOutOfDateInterval, stoppingToken);
-            }
+            _logger.LogDebug("所有消费者都没有配置重置时间间隔，不重置超时消息");
+            return;
         }
-        catch (TaskCanceledException) { }
+        var interval = _options.Value.ResetOutOfDateInterval;
+        if (interval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(interval));
+        var failures = 0;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            var failed = false;
+            try
+            {
+                if (await _storageProvider.TryAcquireResetLeaseAsync(interval, stoppingToken))
+                {
+                    foreach (var topic in topics)
+                    {
+                        stoppingToken.ThrowIfCancellationRequested();
+                        try
+                        {
+                            await _storageProvider.ResetOutOfDateMessagesAsync(topic.Topic,
+                                DateTime.Now.Subtract(topic.ResetInterval!.Value), stoppingToken);
+                        }
+                        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                        {
+                            failed = true;
+                            _logger.LogError(ex, "重置超时消息失败：{Topic}", topic.Topic);
+                        }
+                    }
+                    if (!failed) _logger.LogDebug("重置超时消息状态完成");
+                }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                failed = true;
+                _logger.LogError(ex, "重置扫描失败，稍后重试");
+            }
+            failures = failed ? Math.Min(8, failures + 1) : 0;
+            var delay = failed ? TimeSpan.FromMilliseconds(Math.Min(300000,
+                Math.Max(100, interval.TotalMilliseconds) * (1 << (failures - 1)) * (1 + Random.Shared.NextDouble() * 0.2))) : interval;
+            try { await Task.Delay(delay, stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+        }
     }
 }

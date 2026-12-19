@@ -39,6 +39,23 @@ public class ResetMessageBackgroundServiceTests
     }
 
     [Fact]
+    public async Task Scan_ShouldSurviveLeaseErrorAndContinueAfterTopicError()
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        _mockOptions.Object.Value.ResetOutOfDateInterval = TimeSpan.FromMilliseconds(10);
+        _mockConsumerProvider.Setup(x => x.GetConsumerInfos()).Returns(new[] { "bad", "healthy" }
+            .Select(t => new ConsumerInfo { ConsumerOptions = new ConsumerOptions { Topic = t, ResetInterval = TimeSpan.FromSeconds(1) } }).ToList());
+        _mockStorageProvider.SetupSequence(x => x.TryAcquireResetLeaseAsync(It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException()).ReturnsAsync(true);
+        _mockStorageProvider.Setup(x => x.ResetOutOfDateMessagesAsync("bad", It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException());
+        _mockStorageProvider.Setup(x => x.ResetOutOfDateMessagesAsync("healthy", It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .Callback(() => stop.Cancel()).Returns(Task.CompletedTask);
+        await _service.ExecuteAsync(stop.Token);
+        _mockStorageProvider.Verify(x => x.ResetOutOfDateMessagesAsync("healthy", It.IsAny<DateTime>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_ShouldResetMessages_WhenNotCancelled()
     {
         // Arrange

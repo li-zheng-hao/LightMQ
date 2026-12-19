@@ -27,15 +27,24 @@ public class ClearOldMessagesBackgroundService : IBackgroundService
             {
                 await Task.Delay(GetDelayToNextRunTime(), stoppingToken);
 
-                if (stoppingToken.IsCancellationRequested)
-                    break;
+                try
+                {
+                    // 清理的最长执行时间短于租约，防止跨轮次重叠。
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    timeout.CancelAfter(TimeSpan.FromHours(1));
+                    if (!await _storageProvider.TryAcquireCleanupLeaseAsync(TimeSpan.FromHours(2), timeout.Token))
+                        continue;
 
-                await _storageProvider.ClearOldMessagesAsync(stoppingToken);
-
-                _logger.LogDebug("清除历史消息完成");
+                    await _storageProvider.ClearOldMessagesAsync(timeout.Token);
+                    _logger.LogDebug("清除历史消息完成");
+                }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    _logger.LogError(ex, "清除历史消息失败，下一轮重试");
+                }
             }
         }
-        catch (TaskCanceledException) { }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
     /// <summary>

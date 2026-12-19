@@ -17,10 +17,25 @@ public class ClearOldMessagesBackgroundServiceTests
     public ClearOldMessagesBackgroundServiceTests()
     {
         _mockStorageProvider = new Mock<IStorageProvider>();
+        _mockStorageProvider.Setup(sp => sp.TryAcquireCleanupLeaseAsync(It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
         _mockLogger = new Mock<ILogger<ClearOldMessagesBackgroundService>>();
         _options = Microsoft.Extensions.Options.Options.Create(new LightMQOptions { MessageExpireDuration = TimeSpan.FromSeconds(100) });
         _service = new ClearOldMessagesBackgroundService(_mockLogger.Object, _mockStorageProvider.Object, _options);
     }
+
+    [Fact]
+    public async Task ExecuteAsync_ShouldSkipCleanup_WhenAnotherNodeHoldsLease()
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        _mockStorageProvider.Setup(sp => sp.TryAcquireCleanupLeaseAsync(It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Callback(() => stop.Cancel()).ReturnsAsync(false);
+        var service = new ImmediateClearOldMessagesService(_mockLogger.Object, _mockStorageProvider.Object, _options);
+        await service.ExecuteAsync(stop.Token);
+        _mockStorageProvider.Verify(sp => sp.TryAcquireCleanupLeaseAsync(It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Once);
+        _mockStorageProvider.Verify(sp => sp.ClearOldMessagesAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task ExecuteAsync_ShouldClearOldMessages_WhenNotCancelled()
     {

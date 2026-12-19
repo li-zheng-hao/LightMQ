@@ -9,6 +9,15 @@ public class Message
     /// 消息唯一id
     /// </summary>
     public string Id { get; set; }
+
+    /// <summary>由存储在每次领取时分配，回写时必须携带本次领取的标识。</summary>
+    public string? LeaseId { get; set; }
+
+    internal long BufferedAt { get; set; }
+
+    /// <summary>MongoDB 批量回执部分命中时用于核对的最近一次提交标识。</summary>
+    [JsonIgnore]
+    public string? LastSettledLeaseId { get; set; }
     
     /// <summary>
     /// 状态

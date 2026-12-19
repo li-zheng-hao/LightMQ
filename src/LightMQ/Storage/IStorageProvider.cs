@@ -106,6 +106,10 @@ public interface IStorageProvider
     /// <returns>获取成功返回 true</returns>
     Task<bool> TryAcquireResetLeaseAsync(TimeSpan duration, CancellationToken cancellationToken = default);
 
+    /// <summary>历史清理独占租约，独立于超时重置。第三方存储默认沿用原有清理行为。</summary>
+    Task<bool> TryAcquireCleanupLeaseAsync(TimeSpan duration, CancellationToken cancellationToken = default)
+        => Task.FromResult(true);
+
     /// <summary>
     /// 批量拉取新消息（最多领取 count 条，状态原子改为 Processing）
     /// </summary>
@@ -148,4 +152,10 @@ public interface IStorageProvider
     /// <param name="currentMessage"></param>
     /// <returns></returns>
     Task RequeueMessageAsync(Message currentMessage);
+}
+
+/// <summary>支持在途消息续租的存储。返回 false 表示消息已不属于当前领取者。</summary>
+public interface IMessageLeaseStorage
+{
+    Task<bool> RenewLeaseAsync(Message message, CancellationToken cancellationToken = default);
 }

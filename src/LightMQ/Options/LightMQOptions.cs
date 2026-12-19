@@ -39,4 +39,10 @@ public class LightMQOptions
     /// 服务退出超时时间 默认10秒
     /// </summary>
     public TimeSpan ExitTimeOut { get; set; }
+
+    /// <summary>节点内合并成功回执。默认关闭；提交成功前消费者仍持有消息。</summary>
+    public bool EnableBatchAck { get; set; }
+    public int AckBatchSize { get; set; } = 100;
+    public TimeSpan AckFlushInterval { get; set; } = TimeSpan.FromMilliseconds(10);
+    public int AckBufferCapacity { get; set; } = 1024;
 }

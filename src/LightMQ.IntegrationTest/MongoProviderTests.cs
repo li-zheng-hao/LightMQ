@@ -81,7 +81,7 @@ public class MongoProviderTests : IAsyncLifetime
             Topic = "OldTopic",
             Data = "OldData",
             CreateTime = DateTime.UtcNow.AddDays(-8), // 设置为旧消息
-            Status = MessageStatus.Waiting,
+            Status = MessageStatus.Success,
             ExecutableTime = DateTime.UtcNow.AddDays(-1),
             RetryCount = 0,
             Queue = "OldQueue",

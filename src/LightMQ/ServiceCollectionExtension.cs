@@ -27,6 +27,7 @@ public static class ServiceCollectionExtension
 
         serviceCollection.AddSingleton<IMessagePublisher, MessagePublisher>();
         serviceCollection.AddSingleton<IConsumerProvider, ConsumerProvider>();
+        serviceCollection.AddSingleton<MessageSettlement>();
         serviceCollection.AddTransient<IPollMessageTask,PollMessageTask>();
         serviceCollection.AddHostedService<DispatcherService>();
 

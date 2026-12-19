@@ -1,3 +1,4 @@
+using LightMQ.Storage;
 using LightMQ.Options;
 using LightMQ.Storage.Sqlite;
 using LightMQ.Transport;
@@ -71,6 +72,62 @@ public class SqliteProviderTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task BatchApply_ShouldOnlyRenewAndAckCurrentLeases()
+    {
+        var db = _sqliteStorageProvider;
+        var now = DateTime.Now;
+        await db.PublishNewMessagesAsync(Enumerable.Range(1, 5).Select(i => new Message
+        {
+            Id = Guid.NewGuid().ToString(), Topic = "mixed", CreateTime = now,
+            ExecutableTime = now.AddMinutes(-1), Data = i.ToString(),
+        }).ToList());
+        var claimed = await db.PollNewMessagesAsync("mixed", 5);
+        Assert.Equal(5, claimed.Count);
+        var stale = claimed[0];
+        await db.RequeueMessageAsync(stale);
+        var next = Assert.Single(await db.PollNewMessagesAsync("mixed", 1));
+        var renewed = await db.ApplyAsync(LeaseOperation.Renew, claimed);
+        Assert.Equal(4, renewed.Count);
+        Assert.DoesNotContain(new LeaseKey(stale.Id, stale.LeaseId!), renewed);
+        var confirmed = await db.ApplyAsync(LeaseOperation.Ack, claimed);
+        Assert.True(confirmed.SetEquals(renewed));
+        Assert.Empty(await db.ApplyAsync(LeaseOperation.Ack, claimed));
+        Assert.True(await db.RenewLeaseAsync(next));
+        next.RetryCount = 1;
+        next.ExecutableTime = now.AddMinutes(2);
+        Assert.Single(await db.ApplyAsync(LeaseOperation.Retry, [next]));
+        Assert.Empty(await db.PollNewMessagesAsync("mixed", 5));
+    }
+
+    [Fact]
+    public async Task ExpiredOwner_CannotRenewOrSettleAfterReclaim()
+    {
+        var db = _sqliteStorageProvider;
+        var msg = new Message { Id = Guid.NewGuid().ToString(), Topic = "owned", Data = "json",
+            CreateTime = DateTime.Now, ExecutableTime = DateTime.Now.AddMinutes(-1), Queue = "q" };
+        await db.PublishNewMessageAsync(msg);
+        var old = Assert.Single(await db.PollNewMessagesAsync(msg.Topic, "q", 5));
+        Assert.NotNull(old.LeaseId);
+        Assert.True(await db.RenewLeaseAsync(old));
+        await db.ResetOutOfDateMessagesAsync(msg.Topic, DateTime.Now.AddMinutes(1));
+        var current = await db.PollNewMessageAsync(msg.Topic);
+        Assert.NotNull(current);
+        Assert.NotEqual(old.LeaseId, current.LeaseId);
+        Assert.False(await db.RenewLeaseAsync(old));
+        await db.AckMessageAsync(old);
+        await db.NackMessageAsync(old);
+        await db.RequeueMessageAsync(old);
+        await db.UpdateRetryInfoAsync(old);
+        await db.ResetMessageAsync(old);
+        await db.ResetMessageAsync(msg);
+        Assert.True(await db.RenewLeaseAsync(current));
+        await db.RequeueMessageAsync(current);
+        var last = Assert.Single(await db.PollNewMessagesAsync(msg.Topic, 1));
+        await db.AckMessageAsync(last);
+        Assert.False(await db.RenewLeaseAsync(last));
+    }
+
+    [Fact]
     public async Task PublishNewMessageAsync_ShouldInsertMessageIntoDatabase()
     {
         // Arrange
@@ -100,6 +157,47 @@ public class SqliteProviderTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CleanupLease_ShouldExcludeSecondNode_EvenAfterInit()
+    {
+        var options = Microsoft.Extensions.Options.Options.Create(new SqliteOptions
+        {
+            ConnectionString = $"Data Source={Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False",
+        });
+        await using var keepAlive = new SqliteConnection(options.Value.ConnectionString);
+        await keepAlive.OpenAsync();
+        var first = new SqliteStorageProvider(_options, options);
+        var second = new SqliteStorageProvider(_options, options);
+        var duration = TimeSpan.FromMinutes(1);
+        await first.InitTables(default);
+        Assert.True(await first.TryAcquireCleanupLeaseAsync(duration));
+        await second.InitTables(default);
+        Assert.False(await second.TryAcquireCleanupLeaseAsync(duration));
+        Assert.True(await second.TryAcquireResetLeaseAsync(duration));
+    }
+
+    [Fact]
+    public async Task Cleanup_ShouldDrainMultipleBatches_AndKeepActiveAndRecentMessages()
+    {
+        await using var cmd = _connection.CreateCommand();
+        cmd.CommandText = $"""
+            WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < 1005)
+            INSERT INTO {_options.Value.TableName} (Id, Topic, Data, CreateTime, Status, ExecutableTime, RetryCount)
+            SELECT 'batch-' || n, 'batch', 'data', CASE WHEN n=1 THEN @now ELSE @old END,
+                   CASE WHEN n=2 THEN 0 WHEN n=3 THEN 1 ELSE 2+n%2 END, @now, 0 FROM numbers;
+            """;
+        cmd.Parameters.AddWithValue("@now", DateTime.Now);
+        cmd.Parameters.AddWithValue("@old", DateTime.Now.AddDays(-8));
+        await cmd.ExecuteNonQueryAsync();
+        await _sqliteStorageProvider.ClearOldMessagesAsync();
+        cmd.CommandText = $"SELECT Id FROM {_options.Value.TableName} WHERE Topic='batch' ORDER BY Id";
+        await using var reader = await cmd.ExecuteReaderAsync();
+        var retained = new List<string>();
+        while (await reader.ReadAsync())
+            retained.Add(reader.GetString(0));
+        Assert.Equal(new[] { "batch-1", "batch-2", "batch-3" }, retained);
+    }
+
+    [Fact]
     public async Task ClearOldMessagesAsync_ShouldDeleteOldMessages()
     {
         // Arrange
@@ -109,7 +207,7 @@ public class SqliteProviderTests : IAsyncLifetime
             Topic = "OldTopic",
             Data = "OldData",
             CreateTime = DateTime.Now.AddDays(-8),
-            Status = MessageStatus.Waiting,
+            Status = MessageStatus.Success,
             ExecutableTime = DateTime.Now.AddMinutes(5),
             RetryCount = 0,
             Header = "OldHeader",

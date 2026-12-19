@@ -18,7 +18,8 @@ public class DispatcherService : Microsoft.Extensions.Hosting.BackgroundService
     private readonly IConsumerProvider _consumerProvider;
 
     protected List<IPollMessageTask> _tasks;
-    private IEnumerable<IBackgroundService> _backgroundServices;
+    private readonly IEnumerable<IBackgroundService> _backgroundServices;
+    private readonly List<Task> _runningTasks = new();
 
     public DispatcherService(
         ILogger<DispatcherService> logger,
@@ -76,12 +77,7 @@ public class DispatcherService : Microsoft.Extensions.Hosting.BackgroundService
     {
         foreach (var task in _backgroundServices)
         {
-            Task.Factory.StartNew(
-                async () => await task.ExecuteAsync(cancelToken),
-                cancelToken,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default
-            );
+            _runningTasks.Add(ObserveAsync(task.ExecuteAsync(cancelToken), cancelToken));
         }
     }
 
@@ -93,12 +89,20 @@ public class DispatcherService : Microsoft.Extensions.Hosting.BackgroundService
             // 避免每个并发任务各自轮询一次数据库
             var scheduleConsumeTask = _serviceProvider.GetRequiredService<IPollMessageTask>();
             _tasks.Add(scheduleConsumeTask);
-            Task.Factory.StartNew(
-                async () => await scheduleConsumeTask.RunAsync(consumer, cancellationToken),
-                cancellationToken,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default
-            );
+            _runningTasks.Add(ObserveAsync(scheduleConsumeTask.RunAsync(consumer, cancellationToken), cancellationToken));
+        }
+    }
+
+    private async Task ObserveAsync(Task task, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "LightMQ后台任务异常退出");
         }
     }
 
@@ -108,12 +112,16 @@ public class DispatcherService : Microsoft.Extensions.Hosting.BackgroundService
         {
             using var tokenSource = new CancellationTokenSource();
             tokenSource.CancelAfter(_options.Value.ExitTimeOut);
+            var completion = Task.WhenAll(_runningTasks);
             while (true)
             {
                 tokenSource.Token.ThrowIfCancellationRequested();
 
-                if (_tasks.All(it => it.IsRunning == false))
+                if (_tasks.All(it => !it.IsRunning))
+                {
+                    await completion.WaitAsync(tokenSource.Token);
                     break;
+                }
 
                 var topics = _tasks
                     .Where(it => it.IsRunning)

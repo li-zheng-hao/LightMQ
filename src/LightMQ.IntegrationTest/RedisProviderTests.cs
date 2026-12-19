@@ -1,3 +1,4 @@
+using LightMQ.Storage;
 using LightMQ.Options;
 using LightMQ.Storage.Redis;
 using LightMQ.Transport;
@@ -18,7 +19,7 @@ public class RedisProviderTests : IAsyncLifetime
         _options = Microsoft.Extensions.Options.Options.Create(new LightMQOptions());
         var connStr = Environment.GetEnvironmentVariable("APP_REDIS_CONNECTIONSTRING") ?? "localhost:6379";
         _redisOptions = Microsoft.Extensions.Options.Options.Create(
-            new RedisOptions { ConnectionString = connStr }
+            new RedisOptions { ConnectionString = connStr, KeyPrefix = $"lightmq-test-{Guid.NewGuid():N}" }
         );
         _provider = new RedisStorageProvider(_options, _redisOptions);
         _db = ConnectionMultiplexer.Connect(connStr).GetDatabase();
@@ -32,6 +33,77 @@ public class RedisProviderTests : IAsyncLifetime
         var server = _db.Multiplexer.GetServer(_redisOptions.Value.ConnectionString);
         foreach (var key in server.Keys(pattern: $"{prefix}:*"))
             await _db.KeyDeleteAsync(key);
+    }
+
+    [Fact]
+    public async Task Notifications_ShouldWakeForPublishRetryAndDelayedDelivery()
+    {
+        _redisOptions.Value.EnableNotifications = true;
+        _redisOptions.Value.NotificationJitter = TimeSpan.Zero;
+        _redisOptions.Value.NotificationFallbackInterval = TimeSpan.FromSeconds(30);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = timeout.Token;
+        var topic = "wake";
+        await using var listener = await _provider.SubscribeAsync(topic, token);
+        Assert.NotNull(listener);
+        Assert.Empty(await _provider.PollNewMessagesAsync(topic, 1, token));
+        await _provider.PublishNewMessageAsync(new Message { Id = "w", Topic = topic, Data = "test",
+            CreateTime = DateTime.Now, ExecutableTime = DateTime.Now.AddSeconds(-1) }, token);
+        await listener.WaitAsync(token);
+        var claimed = Assert.Single(await _provider.PollNewMessagesAsync(topic, 1, token));
+        claimed.ExecutableTime = DateTime.Now.AddSeconds(2);
+        await _provider.UpdateRetryInfoAsync(claimed, token);
+        await listener.WaitAsync(token);
+        Assert.Empty(await _provider.PollNewMessagesAsync(topic, 1, token));
+        await listener.WaitAsync(token);
+        Assert.Single(await _provider.PollNewMessagesAsync(topic, 1, token));
+    }
+
+    [Fact]
+    public async Task RandomClaim_ShouldAvoidPreviousAndPersistPendingUntilAck()
+    {
+        var topic = "phase4";
+        var messages = new[] { "a", "b", "later" }.Select(q => new Message
+        {
+            Id = q, Topic = topic, Queue = q, Data = q, CreateTime = DateTime.Now,
+            ExecutableTime = q == "later" ? DateTime.Now.AddDays(10) : DateTime.Now.AddMinutes(-1),
+        }).ToList();
+        await _provider.PublishNewMessagesAsync(messages);
+        var prefix = $"{_redisOptions.Value.KeyPrefix}:{topic}:";
+        Assert.True(await _db.KeyExistsAsync(prefix + "msg:later"));
+        Assert.Null(await _db.KeyTimeToLiveAsync(prefix + "msg:later"));
+        var b = Assert.Single(await _provider.ClaimRandomAsync(topic, "a", 3, default));
+        Assert.Equal("b", b.Queue);
+        var a = Assert.Single(await _provider.ClaimRandomAsync(topic, "b", 3, default));
+        Assert.Equal(2, (await _provider.ApplyAsync(LeaseOperation.Renew, [a,b])).Count);
+        await _provider.RequeueMessageAsync(b);
+        Assert.Null(await _db.KeyTimeToLiveAsync(prefix + "state:b"));
+        Assert.Single(await _provider.ApplyAsync(LeaseOperation.Ack, [a,b]));
+        Assert.NotNull(await _db.KeyTimeToLiveAsync(prefix + "msg:a"));
+        Assert.Single(await _provider.PollNewMessagesAsync(topic, 3));
+    }
+
+    [Fact]
+    public async Task ActiveIndexAndLease_ShouldSurviveRetryAndRejectStaleAck()
+    {
+        var msg = new Message { Topic = "leases", Id = "1", Data = "payload", Queue = "q1",
+            CreateTime = DateTime.Now, ExecutableTime = DateTime.Now.AddMinutes(-1) };
+        await _provider.PublishNewMessageAsync(msg);
+        var body = $"{_redisOptions.Value.KeyPrefix}:leases:msg:1";
+        var before = await _db.StringGetAsync(body);
+        Assert.Equal("q1", Assert.Single(await _provider.PollAllQueuesAsync(msg.Topic)));
+        var old = Assert.Single(await _provider.PollNewMessagesAsync(msg.Topic, 3));
+        Assert.Empty(await _provider.PollAllQueuesAsync(msg.Topic));
+        Assert.True(await _provider.RenewLeaseAsync(old));
+        await _provider.ResetOutOfDateMessagesAsync(msg.Topic, DateTime.Now.AddMinutes(1));
+        var current = Assert.Single(await _provider.PollNewMessagesAsync(msg.Topic, "q1", 3));
+        await _provider.AckMessageAsync(old);
+        Assert.False(await _provider.RenewLeaseAsync(old));
+        Assert.True(await _provider.RenewLeaseAsync(current));
+        current.ExecutableTime = DateTime.Now.AddHours(1);
+        await _provider.UpdateRetryInfoAsync(current);
+        Assert.Empty(await _provider.PollAllQueuesAsync(msg.Topic));
+        Assert.Equal(before, await _db.StringGetAsync(body));
     }
 
     [Fact]
@@ -141,7 +213,7 @@ public class RedisProviderTests : IAsyncLifetime
         };
 
         await _provider.PublishNewMessageAsync(msg);
-        await _provider.PollNewMessageAsync("AckT");
+        msg = (await _provider.PollNewMessageAsync("AckT"))!;
         await _provider.AckMessageAsync(msg);
 
         var polled = await _provider.PollNewMessageAsync("AckT");
@@ -160,7 +232,7 @@ public class RedisProviderTests : IAsyncLifetime
         };
 
         await _provider.PublishNewMessageAsync(msg);
-        await _provider.PollNewMessageAsync("NackT");
+        msg = (await _provider.PollNewMessageAsync("NackT"))!;
         await _provider.NackMessageAsync(msg);
 
         var polled = await _provider.PollNewMessageAsync("NackT");
@@ -179,7 +251,7 @@ public class RedisProviderTests : IAsyncLifetime
         };
 
         await _provider.PublishNewMessageAsync(msg);
-        await _provider.PollNewMessageAsync("RequeueT");
+        msg = (await _provider.PollNewMessageAsync("RequeueT"))!;
         await _provider.RequeueMessageAsync(msg);
 
         var polled = await _provider.PollNewMessageAsync("RequeueT");
@@ -199,7 +271,7 @@ public class RedisProviderTests : IAsyncLifetime
         };
 
         await _provider.PublishNewMessageAsync(msg);
-        await _provider.PollNewMessageAsync("RetryT");
+        msg = (await _provider.PollNewMessageAsync("RetryT"))!;
 
         msg.RetryCount = 1;
         msg.ExecutableTime = DateTime.Now.AddMinutes(-1);

@@ -24,6 +24,7 @@ public class PollMessageTaskTests
     {
         _mockLogger = new Mock<ILogger<PollMessageTask>>();
         _mockStorageProvider = new Mock<IStorageProvider>();
+        _mockStorageProvider.As<IMessageLeaseStorage>();
         _mockConsumer = new Mock<IMessageConsumer>();
         _mockServiceProvider = MockHelper.GetMockServiceProviderWithFakeConsumer(true);
 
@@ -32,6 +33,123 @@ public class PollMessageTaskTests
             _mockServiceProvider.Object,
             _mockStorageProvider.Object
         );
+    }
+
+    [Fact]
+    public async Task SharedAck_ShouldRetryOneBatchAndFlushLastReceiptOnDispose()
+    {
+        var provider = new Mock<IStorageProvider>();
+        var batch = provider.As<ILeaseBatchStorage>();
+        var attempts = new List<int>();
+        batch.Setup(x => x.ApplyAsync(LeaseOperation.Ack, It.IsAny<IReadOnlyList<Message>>(), It.IsAny<CancellationToken>()))
+            .Returns((LeaseOperation _, IReadOnlyList<Message> rows, CancellationToken token) =>
+            {
+                attempts.Add(rows.Count);
+                if (attempts.Count == 1) throw new TimeoutException();
+                return Task.FromResult(rows.Select(m => new LeaseKey(m.Id, m.LeaseId!)).ToHashSet());
+            });
+        var service = new MessageSettlement(provider.Object, new LightMQOptions
+        {
+            EnableBatchAck = true, AckBufferCapacity = 2, AckBatchSize = 2, AckFlushInterval = TimeSpan.FromSeconds(30),
+        }, _mockLogger.Object);
+        Task Write(string id) => service.WriteAsync(new Message { Id = id, LeaseId = id, Topic = "test" }, LeaseOperation.Ack);
+        await Task.WhenAll(Write("1"), Write("2")).WaitAsync(TimeSpan.FromSeconds(4));
+        var last = Write("3");
+        await service.DisposeAsync();
+        await last.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(new[] { 2, 2, 1 }, attempts);
+    }
+
+    [Fact]
+    public void RetryDelay_ShouldPreserveDefaultAndRespectBackoffCap()
+    {
+        var options = new ConsumerOptions { RetryInterval = TimeSpan.FromSeconds(2), MaxRetryInterval = TimeSpan.FromSeconds(12) };
+        Assert.Equal(options.RetryInterval, PollMessageTask.RetryDelay(options, 4));
+        options.UseExponentialRetry = true;
+        Assert.InRange(PollMessageTask.RetryDelay(options, 3).TotalSeconds, 6.4, 9.6);
+        Assert.Equal(options.MaxRetryInterval, PollMessageTask.RetryDelay(options, 6));
+    }
+
+    [Fact]
+    public async Task Prefetch_ShouldRenewBothRunningAndBufferedMessages_AndReturnBufferOnStop()
+    {
+        var info = new ConsumerInfo
+        {
+            ConsumerType = typeof(FakeConsumer),
+            ConsumerOptions = new ConsumerOptions
+            {
+                Topic = "lease", ParallelNum = 1, PrefetchCount = 4, PollBatchCount = 3,
+                RefillThreshold = 1, ResetInterval = TimeSpan.FromMilliseconds(300),
+            },
+        };
+        var messages = Enumerable.Range(1, 3).Select(n => new Message
+        {
+            Id = n.ToString(), LeaseId = Guid.NewGuid().ToString(), Topic = "lease", Data = "payload",
+        }).ToList();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var renewed = new HashSet<string>();
+        var leases = _mockStorageProvider.As<IMessageLeaseStorage>();
+        leases.Setup(x => x.RenewLeaseAsync(It.IsAny<Message>(), It.IsAny<CancellationToken>()))
+            .Returns((Message msg, CancellationToken _) =>
+            {
+                renewed.Add(msg.Id);
+                if (renewed.Count == 3) stop.Cancel();
+                return Task.FromResult(true);
+            });
+        _mockServiceProvider.Setup(sp => sp.GetService(typeof(FakeConsumer))).Returns(new FakeConsumer { Seconds = 10 });
+        _mockStorageProvider.Setup(sp => sp.PollNewMessagesAsync("lease", 3, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(messages);
+        await _pollMessageTask.RunAsync(info, stop.Token).WaitAsync(TimeSpan.FromSeconds(7));
+        Assert.Equal(3, renewed.Count);
+        _mockStorageProvider.Verify(sp => sp.PollNewMessagesAsync("lease", It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        foreach (var msg in messages)
+            _mockStorageProvider.Verify(sp => sp.ResetMessageAsync(msg, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task RunAsync_ShouldRecoverAfterPollTimeoutAndFailedAck_WithoutRetryingBusiness()
+    {
+        var info = new ConsumerInfo
+        {
+            ConsumerType = typeof(FakeConsumer),
+            ConsumerOptions = new ConsumerOptions
+            {
+                Topic = "test", ParallelNum = 1, RetryCount = 1, PollInterval = TimeSpan.FromMilliseconds(10),
+            },
+        };
+        var first = new Message { Id = "first", Topic = "test", Data = "1" };
+        var next = new Message { Id = "next", Topic = "test", Data = "2" };
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var polls = 0;
+        _mockServiceProvider.Setup(sp => sp.GetService(typeof(FakeConsumer))).Returns(new FakeConsumer());
+        _mockStorageProvider.Setup(sp => sp.PollNewMessagesAsync("test", 1, It.IsAny<CancellationToken>()))
+            .Returns(() => ++polls switch
+            {
+                1 => Task.FromException<List<Message>>(new TaskCanceledException("storage timeout")),
+                2 => Task.FromResult(new List<Message> { first }),
+                3 => Task.FromResult(new List<Message> { next }),
+                _ => Task.FromResult(new List<Message>()),
+            });
+        _mockStorageProvider.Setup(sp => sp.AckMessageAsync(first, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException());
+        _mockStorageProvider.Setup(sp => sp.AckMessageAsync(next, It.IsAny<CancellationToken>()))
+            .Callback(() => stop.Cancel()).Returns(Task.CompletedTask);
+
+        await _pollMessageTask.RunAsync(info, stop.Token).WaitAsync(TimeSpan.FromSeconds(7));
+
+        _mockStorageProvider.Verify(sp => sp.AckMessageAsync(next, It.IsAny<CancellationToken>()), Times.Once);
+        _mockStorageProvider.Verify(sp => sp.UpdateRetryInfoAsync(first, It.IsAny<CancellationToken>()), Times.Never);
+        _mockStorageProvider.Verify(sp => sp.NackMessageAsync(first, It.IsAny<CancellationToken>()), Times.Never);
+        _mockStorageProvider.Verify(sp => sp.ResetMessageAsync(first, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public void PollDelay_ShouldBackOffWithinJitterAndCap()
+    {
+        var interval = TimeSpan.FromSeconds(1);
+        Assert.InRange(PollMessageTask.GetPollDelay(interval, 0, true).TotalMilliseconds, 1600d, 2400d);
+        Assert.InRange(PollMessageTask.GetPollDelay(interval, 3).TotalMilliseconds, 3200d, 4800d);
+        Assert.InRange(PollMessageTask.GetPollDelay(interval, 10).TotalMilliseconds, 24000d, 30000d);
     }
 
     [Fact]
