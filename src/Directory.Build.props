@@ -3,7 +3,7 @@
     <LangVersion>latest</LangVersion>
     <NoWarn>$(NoWarn),8618,CS8618,CS1591,NU1903,NU1902,CS1572,CS1573</NoWarn>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <Version>4.3.0-preview.2</Version>
+    <Version>4.3.0</Version>
 
     <!-- 通用打包配置：所有 nuget 库项目共用，新增项目无需逐个配置。
          非打包项目（示例/测试）请在各自 csproj 中设置 IsPackable=false，
